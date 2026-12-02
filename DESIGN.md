@@ -1,129 +1,133 @@
-# Desain — Xiaozhi Pi Client (ringan buat Pi 3B)
+# Design — Xiaozhi Pi Client (lightweight for the Pi 3B)
 
-## Kenapa ini ringan
+## Why it is lightweight
 
-Client ini cuma melakukan persis apa yang dilakukan firmware ESP32:
-tangkap audio mic → encode Opus → kirim ke server → terima Opus →
-decode → mainkan ke speaker. Semua AI (STT, LLM, TTS) ada di server.
+This client does exactly what the ESP32 firmware does: capture mic
+audio → encode Opus → send to the server → receive Opus → decode →
+play to the speaker. All AI (STT, LLM, TTS) lives on the server.
 
-Perkiraan pemakaian RAM (Pi 3B, 1 GB, ~400 MB kosong):
+Estimated RAM usage (Pi 3B, 1 GB):
 
-| Komponen | Perkiraan |
+| Component | Estimate |
 |---|---|
 | Python interpreter | ~15–20 MB |
 | numpy + sounddevice + PortAudio | ~25–35 MB |
 | websockets + requests | ~10 MB |
 | opuslib + libopus | ~3 MB |
-| Porcupine (wake word, kalau aktif) | ~5–10 MB |
-| Buffer audio + antrean | ~3–5 MB |
+| Porcupine (wake word, if enabled) | ~5–10 MB |
+| Audio buffers + queues | ~3–5 MB |
 | **Total** | **~60–100 MB** |
 
-Itu muat longgar di ~400 MB yang tersisa (CasaOS + AdGuard + uxplay +
-SMB sudah jalan). Bandingkan dengan py-xiaozhi (framework lengkap):
-300–500 MB lebih, karena ada GUI Qt, MCP server, dan wake word
-Sherpa-ONNX. Client ini ~5x lebih ringan karena tidak membawa semua itu.
+That leaves comfortable headroom on a 1 GB Pi 3B. Compare with
+py-xiaozhi (the full framework): 300–500 MB or more, because it carries
+a Qt GUI, an MCP server and the Sherpa-ONNX wake word. This client is
+roughly 5× lighter because it carries none of that.
 
-CPU juga kecil: encode/decode Opus 60 ms dan Porcupine masing-masing
-~1–2 ms per frame di Cortex-A53; total beban CPU saat idle (menunggu
-wake word) hanya beberapa persen.
+CPU load is small too: Opus encode/decode (60 ms frames) and Porcupine
+each take ~1–2 ms per frame on the Cortex-A53; total CPU while idle
+(waiting for the wake word) is only a few percent.
 
-## Pilihan wake word
+## Wake-word choices
 
-Prioritas trigger (yang tersedia akan dipakai, sisanya dilewati):
+Trigger priority (whatever is available is used, the rest are skipped):
 
-1. **Porcupine** (`pvporcupine`, kata `jarvis`) — utama, hands-free.
-   Dipilih karena paling ringan di kelasnya: library native kecil yang
-   dibundel buat Cortex-A53 (Pi 3B), CPU ~1–2%, tanpa model besar yang
-   didownload. Syaratnya cuma AccessKey gratis dari Picovoice Console
-   (daftar sekali, gratis buat personal). Tanpa key, sumber ini
-   nonaktif dan client tetap jalan.
-2. **Tombol GPIO** (default GPIO17 ke GND) — cadangan fisik, tanpa
-   akun/key/model. Tekan = mulai bicara; tekan saat asisten menjawab =
-   batalkan (barge-in). Cocok buat ngetes dan buat yang tidak mau daftar
-   Picovoice.
-3. **Tombol Enter** di terminal — selalu tersedia saat dijalankan manual
-   lewat SSH; otomatis nonaktif kalau jalan sebagai systemd service
-   (stdin bukan TTY).
+1. **Porcupine** (`pvporcupine`, keyword `jarvis`) — primary,
+   hands-free. Chosen because it is the lightest in its class: a small
+   native library bundled for Cortex-A53 (Pi 3B), ~1–2% CPU, no large
+   model to download. The only requirement is a free AccessKey from
+   Picovoice Console (one-time registration, free for personal use).
+   Without a key, this source is disabled and the client still works.
+2. **GPIO button** (default GPIO17 to GND) — physical fallback, no
+   account, key or model. Press = start talking; press while the
+   assistant is answering = cancel (barge-in). Good for testing and for
+   anyone who does not want to register with Picovoice.
+3. **Enter key** in the terminal — always available when run manually
+   over SSH; automatically disabled when running as a systemd service
+   (stdin is not a TTY).
 
-Yang sengaja **tidak** dipakai: Sherpa-ONNX dan openWakeWord (keduanya
-menarik model neural network yang berat buat Pi 3B 1 GB, dan itulah yang
-membuat py-xiaozhi terasa berat). Porcupine cukup buat satu kata bangun.
+Deliberately **not** used: Sherpa-ONNX and openWakeWord (both pull in
+heavy neural-network models for a 1 GB Pi 3B, and that is what makes
+py-xiaozhi feel heavy). Porcupine is enough for a single wake word.
 
-## Arsitektur singkat
+## Short architecture
 
-- **Satu stream mic yang jalan terus.** Satu `sounddevice` InputStream
-  16 kHz memberi makan Porcupine (saat idle) dan Opus encoder (saat
-  mendengarkan). Tidak ada dua proses yang rebutan mic, dan tidak ada
-  jeda start/stop saat wake word terdeteksi.
-- **Satu stream speaker yang jalan terus.** OutputStream 24 kHz menarik
-  PCM dari antrean; kalau kosong, mengeluarkan sunyi. Tidak ada jeda
-  saat TTS mulai.
-- **Resampling.** Kartu I2S (googlevoicehat) native 48 kHz. Client minta
-  16 kHz ke ALSA (plug layer me-resample otomatis); kalau ditolak,
-  buka 48 kHz dan decimate ÷3 di software. Playback minta 24 kHz,
-  fallback 48 kHz + upsample ×2. Jadi tetap jalan walau plug layer
-  tidak tersedia.
-- **State machine:** idle → listening → speaking → idle. Server yang
-  menentukan akhir bicara (VAD, mode `auto`); client juga punya batas
-  30 detik dan tombol/Enter buat menghentikan manual. Wake word dijeda
-  1 detik setelah TTS selesai supaya ekor suara speaker tidak memicu
-  false wake.
-- **Pairing (OTA v1).** Pi tidak punya serial number / kunci HMAC
-  hardware seperti ESP32 (eFuse), jadi dipakai jalur v1 resmi: header
-  `Activation-Version: 1`, body aktivasi `{}`. Server cuma mengecek
-  apakah kode sudah dimasukkan di console. Kredensial (URL + token
-  WebSocket) disimpan di `data/credentials.json`; kalau server menolak
-  kredensial (401/403), file itu dihapus dan pairing diulang otomatis.
-- **Reconnect.** Kalau koneksi putus, client coba lagi tiap 3 detik
-  dengan kredensial tersimpan (tanpa pairing ulang).
+- **One mic stream, always running.** A single `sounddevice`
+  InputStream at 16 kHz feeds Porcupine (while idle) and the Opus
+  encoder (while listening). No two processes fight over the mic, and
+  there is no start/stop gap when the wake word is detected.
+- **One speaker stream, always running.** An OutputStream at 24 kHz
+  pulls PCM from a queue; when empty, it outputs silence. No gap when
+  TTS starts.
+- **Resampling.** The I2S card (googlevoicehat) is natively 48 kHz. The
+  client requests 16 kHz from ALSA (the plug layer resamples
+  automatically); if that is refused, it opens 48 kHz and decimates ÷3
+  in software. Playback requests 24 kHz, falling back to 48 kHz + ×2
+  upsampling. So it keeps working even without the plug layer.
+- **State machine:** idle → listening → speaking → idle. The server
+  decides the end of speech (VAD, `auto` mode); the client also has a
+  30-second limit and the button/Enter for manual stop. The wake word
+  is paused for 1 second after TTS finishes so the speaker tail does
+  not trigger a false wake.
+- **Pairing (OTA v1).** The Pi has no hardware serial number / HMAC key
+  like the ESP32 (eFuse), so the official v1 path is used: header
+  `Activation-Version: 1`, activation body `{}`. The server only checks
+  whether the code has been entered in the console. Credentials
+  (WebSocket URL + token) are stored in `data/credentials.json`; if the
+  server rejects them (401/403), the file is deleted and pairing
+  restarts automatically.
+- **Reconnect.** If the connection drops, the client retries every 3
+  seconds with the stored credentials (no re-pairing).
 
-## Yang sengaja tidak ada
+## Deliberately not included
 
-MCP tools, GUI, kamera, STT/TTS lokal, dan kontrol IoT — semuanya tidak
-dibutuhkan buat tugas setara ESP32, jadi tidak dibawa. Kalau nanti
-dibutuhkan, itu fitur terpisah, bukan bagian client tipis ini.
+MCP tools, a GUI, a camera, on-device STT/TTS and IoT control — none of
+it is needed for an ESP32-equivalent job, so it is not shipped. If any
+of it is needed later, it belongs in a separate feature, not in this
+thin client.
 
-## Yang sudah diverifikasi (tanpa Pi, 2 Des 2026)
+## What has been verified (no hardware)
 
-- **Protokol OTA** — dibaca dari firmware resmi (`main/ota.cc`,
-  `docs/ota.md`) dan client Pi `whisplay-xiaozhi`, lalu **diuji langsung
-  ke server**: `POST https://api.tenclass.net/xiaozhi/ota/` mengembalikan
-  HTTP 200 + `activation.code` (6 digit) + `websocket.url` +
-  `websocket.token`. `POST .../ota/activate` (v1, body `{}`) mengembalikan
-  HTTP 202 `{"message":"Device activation timeout"}` (menunggu kode
-  dimasukkan) — persis seperti dokumentasi.
-- **WebSocket + hello** — diuji langsung: `wss://api.tenclass.net/xiaozhi/v1/`
-  menerima koneksi dan menjawab hello dengan `session_id`, plus
-  `audio_params` `{format: opus, sample_rate: 24000, ...}` — ini
-  mengonfirmasi TTS server memang Opus 24 kHz (jadi decoder 24 kHz
-  sudah benar).
-- **Timeout server lambat** — check-version butuh ~15 detik dan activate
-  ~28 detik (long-poll). Timeout client sudah disesuaikan (30 dtk /
-  45 dtk); ini normal, bukan error.
-- **Paket Python** — dicek di PyPI: `websockets 15.0.1`, `numpy 2.2.6`
-  punya wheel `aarch64` buat Python 3.13 (Trixie); `sounddevice`,
-  `opuslib`, `requests` pure-Python; `pvporcupine 4.0.3` membundel
-  library `raspberry-pi/cortex-a53-aarch64` (cocok buat Pi 3B 64-bit).
-- **Syntax** — `python3 -m py_compile` lolos; `--version` dan `--help`
-  jalan.
+- **OTA protocol** — read from the official firmware (`main/ota.cc`,
+  `docs/ota.md`) and the Pi client `whisplay-xiaozhi`, then **tested
+  live against the server**: `POST https://api.tenclass.net/xiaozhi/ota/`
+  returns HTTP 200 + `activation.code` (6 digits) + `websocket.url` +
+  `websocket.token`. `POST .../ota/activate` (v1, body `{}`) returns
+  HTTP 202 `{"message":"Device activation timeout"}` (waiting for the
+  code to be entered) — exactly as documented.
+- **WebSocket + hello** — tested live:
+  `wss://api.tenclass.net/xiaozhi/v1/` accepts the connection and
+  answers hello with a `session_id`, plus `audio_params`
+  `{format: opus, sample_rate: 24000, ...}` — confirming the server TTS
+  really is Opus 24 kHz (so the 24 kHz decoder is correct).
+- **Slow server timeouts** — check-version takes ~15 seconds and
+  activate ~28 seconds (long-poll). Client timeouts are adjusted
+  accordingly (30 s / 45 s); this is normal, not an error.
+- **Python packages** — checked on PyPI: `websockets 15.0.1`,
+  `numpy 2.2.6` have `aarch64` wheels for Python 3.13 (Trixie);
+  `sounddevice`, `opuslib`, `requests` are pure Python;
+  `pvporcupine 4.0.3` bundles a `raspberry-pi/cortex-a53-aarch64`
+  library (matches the 64-bit Pi 3B).
+- **Syntax** — `python3 -m py_compile` passes; `--version` and `--help`
+  work.
 
-## Yang belum bisa diverifikasi (butuh hardware + akun asli)
+## Not yet verified (needs hardware + a real account)
 
-- **Audio I2S di Pi 3B sungguhan** — apakah `sounddevice` berhasil buka
-  mic 16 kHz (atau fallback 48 kHz + decimate) di kartu googlevoicehat,
-  dan apakah suara yang direkam bersih. Diuji lewat `--test-audio` dan
-  `arecord`/`aplay` di langkah install.
-- **Kualitas Porcupine di mic INMP441** — apakah `jarvis` terdeteksi
-  andal di ruangan (jarak, noise). Kalau sering false positive / tidak
-  terdeteksi, naikkan/turunkan `PORCUPINE_SENSITIVITY` atau ganti kata.
-- **Percakapan end-to-end** — pairing penuh (butuh akun xiaozhi.me dan
-  memasukkan kode), lalu tanya-jawab suara sampai TTS selesai. Bagian
-  ini tidak bisa diuji tanpa akun; hello + session sudah terbukti jalan.
-- **Beban RAM/CPU nyata di retzpi** — angka di atas estimasi. Ukur
-  dengan `top`/`free` saat client jalan berdampingan dengan CasaOS +
-  AdGuard + uxplay.
-- **Tombol GPIO** — belum diuji di hardware; pastikan pin tidak bentrok
-  dengan I2S (GPIO18/19/20/21 dipakai audio; default tombol GPIO17
-  aman).
-- **Service systemd** — file service belum diuji jalan di Pi (butuh
-  `systemctl` di hardware asli).
+- **I2S audio on a real Pi 3B** — whether `sounddevice` opens the mic
+  at 16 kHz (or the 48 kHz + decimate fallback) on the googlevoicehat
+  card, and whether the recording is clean. Tested via `--test-audio`
+  and `arecord`/`aplay` in the install steps.
+- **Porcupine quality on the INMP441 mic** — whether `jarvis` is
+  detected reliably in a room (distance, noise). If there are frequent
+  false positives / misses, raise/lower `PORCUPINE_SENSITIVITY` or
+  change the keyword.
+- **End-to-end conversation** — full pairing (needs a xiaozhi.me
+  account and entering the code), then voice Q&A until TTS finishes.
+  This cannot be tested without an account; hello + session are already
+  proven to work.
+- **Real RAM/CPU load** — the numbers above are estimates. Measure with
+  `top`/`free` while the client runs alongside other services.
+- **GPIO button** — untested on hardware; make sure the pin does not
+  clash with I2S (GPIO18/19/20/21 are used for audio; the default
+  button GPIO17 is safe).
+- **systemd service** — the service file is untested on real hardware
+  (needs `systemctl` on the Pi).
