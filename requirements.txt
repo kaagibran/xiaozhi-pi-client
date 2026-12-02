@@ -1,0 +1,15 @@
+# Minimal dependencies for xiaozhi_pi_client.py on Raspberry Pi OS (ARM).
+# All of these install from wheels (no compiler needed) on Python 3.11+.
+# System packages needed alongside (see INSTALL.md):
+#   sudo apt install libportaudio2 libopus0 alsa-utils
+websockets==15.0.1
+opuslib==3.0.1
+sounddevice==0.5.6
+numpy==2.2.6
+requests==2.34.2
+# Optional: Porcupine wake word (needs a free Picovoice AccessKey).
+# The client runs without it (GPIO button / Enter key still work).
+pvporcupine==4.0.3
+# Optional: GPIO button. Usually already on Raspberry Pi OS; the venv is
+# created with --system-site-packages so the system copy is used.
+gpiozero==2.0.1
